@@ -377,6 +377,12 @@ class HarviaWebsock:
         self.stale_timeout = 600  # seconds without any message before forcing reconnect
         self._last_message_monotonic: float | None = None
         self.watchdog_task: asyncio.Task | None = None
+        # Proactively tear down and reconnect on a fixed interval so the AppSync
+        # subscription is refreshed long before AWS ages it out (~24h) OR silently
+        # stops delivering data while keepalives keep flowing. This is the primary
+        # defence against the "connected but no data" freeze: a dead subscription
+        # cannot persist longer than this interval.
+        self.reconnect_interval = 1800  # 30 minutes
 
 
     async def connect(self):
@@ -385,6 +391,29 @@ class HarviaWebsock:
             self.websocket_task = asyncio.create_task(self.start())
         if self.watchdog_task is None or self.watchdog_task.done():
             self.watchdog_task = asyncio.create_task(self.watchdog())
+
+    async def stop(self):
+        """Cancel the loop + watchdog and close the socket, for a clean unload.
+
+        Without this, every config-entry reload leaks the websocket and watchdog
+        tasks (they loop forever), so duplicate AppSync subscriptions accumulate —
+        which matters because the stale-feed watchdog automation reloads the entry.
+        """
+        for task in (self.websocket_task, self.watchdog_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self.websocket_task = None
+        self.watchdog_task = None
+        if self.websocket is not None:
+            try:
+                await self.websocket.close()
+            except Exception:
+                pass
+            self.websocket = None
 
 
     async def start(self):
@@ -413,6 +442,9 @@ class HarviaWebsock:
                     self.reconnect_attempts = 0
                     await self.websocket.send(json.dumps(payload))
 
+                    # Deadline for a planned periodic reconnect (refresh the subscription).
+                    reconnect_at = asyncio.get_running_loop().time() + self.reconnect_interval
+
                     while True:
                         message = await self.receive_message(self.websocket)
                         if message:
@@ -420,9 +452,18 @@ class HarviaWebsock:
                         else:
                             _LOGGER.error("No 'ka' keepalive received within the timeout window.")
                             break  # Break inner loop to reconnect
+                        if asyncio.get_running_loop().time() >= reconnect_at:
+                            _LOGGER.debug(
+                                "Websock %s: periodic reconnect to refresh subscription.",
+                                self.endpoint,
+                            )
+                            break  # Planned reconnect; closes socket cleanly and re-subscribes.
 
-            except (websockets.exceptions.ConnectionClosedError, asyncio.TimeoutError) as e:
-                _LOGGER.error("Connection error: %s", e)
+            except (websockets.exceptions.ConnectionClosed, asyncio.TimeoutError) as e:
+                # ConnectionClosed covers BOTH a normal 1000 (OK) close and an error
+                # close. AWS sends a clean 1000 when a Cognito-signed socket ages out;
+                # that is expected, so reconnect quietly rather than logging an error.
+                _LOGGER.debug("Websock %s closed (%s); reconnecting.", self.endpoint, e)
             except Exception as e:
                 _LOGGER.exception("Unexpected websocket error on %s: %s", self.endpoint, e)
 
@@ -519,8 +560,11 @@ class HarviaWebsock:
         try:
             message = await asyncio.wait_for(websocket.recv(), self.timeout)
             return message
-        except websockets.exceptions.ConnectionClosedError as e:
-            _LOGGER.error("WebSocket connection was closed: %s", e)
+        except websockets.exceptions.ConnectionClosed as e:
+            # Base class: catches both a clean 1000 (OK) close and an error close.
+            # Return None so the caller breaks out and reconnects via the outer loop.
+            _LOGGER.debug("WebSocket %s connection closed on recv: %s", self.endpoint, e)
+            return None
         except asyncio.TimeoutError:
             return None
 
@@ -563,6 +607,7 @@ class HarviaSauna:
         self.websockDeviceUser = None
         self.websockDataUser = None
         self.api = None
+        self.check_task = None  # the check_connections() supervisor task, tracked so unload can cancel it
 
     async def async_setup(self, config: dict) -> bool:
         """Set up the Harvia Sauna integration from the config entry."""
@@ -584,10 +629,24 @@ class HarviaSauna:
             return False
 
         await self.update_devices()
-        self.hass.loop.create_task(self.check_connections())
+        self.check_task = self.hass.loop.create_task(self.check_connections())
         self.hass.data[DOMAIN]['api'] = self
 
         return True
+
+    async def async_shutdown(self):
+        """Cancel the supervisor and every websocket cleanly (called on unload)."""
+        if self.check_task is not None and not self.check_task.done():
+            self.check_task.cancel()
+            try:
+                await self.check_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self.check_task = None
+        for ws in (self.websockDevice, self.websockDeviceUser,
+                   self.websockData, self.websockDataUser):
+            if ws is not None:
+                await ws.stop()
 
     async def get_device(self, deviceId: str) -> dict:
         query = { "operationName": "Query", "variables": {  "deviceId": deviceId  },      "query": "query Query($deviceId: ID!) {\n  getDeviceState(deviceId: $deviceId) {\n    desired\n    reported\n    timestamp\n    __typename\n  }\n}\n"}
@@ -785,9 +844,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
-    # Clean up stored instance
+    # Cancel background tasks (supervisor + websockets) before dropping the instance,
+    # so a reload does not leak loops / duplicate AppSync subscriptions.
     if DOMAIN in hass.data and entry.entry_id in hass.data[DOMAIN]:
-        hass.data[DOMAIN].pop(entry.entry_id)
+        harvia_sauna = hass.data[DOMAIN].pop(entry.entry_id)
+        try:
+            await harvia_sauna.async_shutdown()
+        except Exception:
+            _LOGGER.exception("Error during Harvia Sauna shutdown")
 
     return unload_ok
 
