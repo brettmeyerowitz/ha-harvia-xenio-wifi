@@ -96,9 +96,21 @@ class HarviaThermostat(ClimateEntity):
             self._device.powerSwitch._is_on = active
             await self._device.powerSwitch.update_state()
 
+    async def async_turn_on(self):
+        """Turn the sauna on (HEAT) — used by HomeKit/voice on-off."""
+        await self.async_set_hvac_mode(HVACMode.HEAT)
+
+    async def async_turn_off(self):
+        """Turn the sauna off — used by HomeKit/voice on-off."""
+        await self.async_set_hvac_mode(HVACMode.OFF)
+
     @property
     def supported_features(self):
-        return ClimateEntityFeature.TARGET_TEMPERATURE
+        return (
+            ClimateEntityFeature.TARGET_TEMPERATURE
+            | ClimateEntityFeature.TURN_ON
+            | ClimateEntityFeature.TURN_OFF
+        )
 
     async def update_state(self):
         # Avoid writing state for disabled entities (HA 2026+ warns about this)
